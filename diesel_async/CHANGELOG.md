@@ -13,6 +13,7 @@ for Rust libraries in [RFC #1105](https://github.com/rust-lang/rfcs/blob/master/
 * Report the SQLSTATE of a MySQL or MariaDB server error through `DatabaseErrorInformation::sqlstate`
 * Report the SQLSTATE of a PostgreSQL error through `DatabaseErrorInformation::sqlstate`
 * Reject a cached prepared statement whose number of bind parameters differs from the query's on PostgreSQL, MySQL and MariaDB connections
+* Compile the code that prepares and executes a PostgreSQL statement once, in diesel-async, instead of again in each crate that executes a query
 
 ## [0.9.2] - 2026-06-19
 
