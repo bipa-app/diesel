@@ -472,31 +472,19 @@ pub(crate) type LoadFuture<'conn, DB> =
 /// Runs a query on a connection of this backend
 ///
 /// rustc compiles a generic function again in each crate that uses it. The functions of
-/// [`AsyncMysqlLikeConnection`] are generic over the backend, so each backend overrides these
-/// functions. An override isn't generic, so rustc compiles it and the futures behind it once,
-/// as part of diesel-async.
+/// [`AsyncMysqlLikeConnection`] are generic over the backend, so each backend implements these
+/// functions. An implementation isn't generic, so rustc compiles it and the futures behind it
+/// once, as part of diesel-async.
 pub(crate) trait RunBuiltQuery: MysqlLikeBackend {
     fn load_built<'conn>(
         conn: &'conn mut AsyncMysqlLikeConnection<Self>,
         query: BuiltQuery<Self>,
-    ) -> LoadFuture<'conn, Self>
-    where
-        Self: MysqlLikeAsyncBackend,
-        QueryFragmentHelper: QueryFragmentForCachedStatement<Self>,
-    {
-        conn.load_prepared(query)
-    }
+    ) -> LoadFuture<'conn, Self>;
 
     fn execute_built<'conn>(
         conn: &'conn mut AsyncMysqlLikeConnection<Self>,
         query: BuiltQuery<Self>,
-    ) -> BoxFuture<'conn, QueryResult<usize>>
-    where
-        Self: MysqlLikeAsyncBackend,
-        QueryFragmentHelper: QueryFragmentForCachedStatement<Self>,
-    {
-        conn.execute_prepared(query)
-    }
+    ) -> BoxFuture<'conn, QueryResult<usize>>;
 }
 
 impl<DB: MysqlLikeAsyncBackend> AsyncMultiConnectionHelper for AsyncMysqlLikeConnection<DB>

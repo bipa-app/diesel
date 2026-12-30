@@ -3,8 +3,9 @@ use std::borrow::Cow;
 use diesel::connection::statement_cache::QueryFragmentForCachedStatement;
 use diesel::mariadb::Mariadb;
 use diesel::prelude::QueryResult;
+use futures_core::future::BoxFuture;
 
-use crate::mysql_like::{RunBuiltQuery, UrlHelper};
+use crate::mysql_like::{BuiltQuery, LoadFuture, RunBuiltQuery, UrlHelper};
 use crate::stmt_cache::QueryFragmentHelper;
 
 use super::mysql_like::AsyncMysqlLikeConnection;
@@ -60,4 +61,20 @@ impl UrlHelper for Mariadb {
     }
 }
 
-impl RunBuiltQuery for Mariadb {}
+impl RunBuiltQuery for Mariadb {
+    #[inline(never)]
+    fn load_built<'conn>(
+        conn: &'conn mut AsyncMariadbConnection,
+        query: BuiltQuery<Self>,
+    ) -> LoadFuture<'conn, Self> {
+        conn.load_prepared(query)
+    }
+
+    #[inline(never)]
+    fn execute_built<'conn>(
+        conn: &'conn mut AsyncMariadbConnection,
+        query: BuiltQuery<Self>,
+    ) -> BoxFuture<'conn, QueryResult<usize>> {
+        conn.execute_prepared(query)
+    }
+}
