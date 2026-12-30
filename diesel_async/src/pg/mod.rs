@@ -222,10 +222,8 @@ impl AsyncConnectionCore for AsyncPgConnection {
         T: AsQuery + 'query,
         T::Query: QueryFragment<Self::Backend> + QueryId + 'query,
     {
-        let query = source.as_query();
-        let load_future = self.with_prepared_statement(query, load_prepared);
-
-        self.run_with_connection_future(load_future)
+        let query = self.build_query(source.as_query());
+        self.load_built(query)
     }
 
     fn execute_returning_count<'conn, 'query, T>(
@@ -235,8 +233,8 @@ impl AsyncConnectionCore for AsyncPgConnection {
     where
         T: QueryFragment<Self::Backend> + QueryId + 'query,
     {
-        let execute = self.with_prepared_statement(source, execute_prepared);
-        self.run_with_connection_future(execute)
+        let query = self.build_query(source);
+        self.execute_built(query)
     }
 }
 
@@ -254,10 +252,8 @@ impl<'a> AsyncConnectionCore for &'a AsyncPgConnection {
         T: AsQuery + 'query,
         T::Query: QueryFragment<Self::Backend> + QueryId + 'query,
     {
-        let query = source.as_query();
-        let load_future = self.with_prepared_statement(query, load_prepared);
-
-        self.run_with_connection_future(load_future)
+        let query = self.build_query(source.as_query());
+        self.load_built(query)
     }
 
     fn execute_returning_count<'conn, 'query, T>(
@@ -267,8 +263,8 @@ impl<'a> AsyncConnectionCore for &'a AsyncPgConnection {
     where
         T: QueryFragment<Self::Backend> + QueryId + 'query,
     {
-        let execute = self.with_prepared_statement(source, execute_prepared);
-        self.run_with_connection_future(execute)
+        let query = self.build_query(source);
+        self.execute_built(query)
     }
 }
 
@@ -336,6 +332,15 @@ impl Drop for AsyncPgConnection {
             let _ = tx.send(());
         }
     }
+}
+
+/// The SQL and the binds of a query, without the type of the query
+struct BuiltQuery {
+    is_safe_to_cache_prepared: QueryResult<bool>,
+    query_id: Option<std::any::TypeId>,
+    to_sql_result: QueryResult<()>,
+    query_builder: PgQueryBuilder,
+    bind_data: BindData,
 }
 
 async fn load_prepared(
@@ -546,15 +551,10 @@ impl AsyncPgConnection {
         drive_future(connection_future, future).boxed()
     }
 
-    fn with_prepared_statement<'a, T, F, R>(
-        &'a self,
-        query: T,
-        callback: fn(&'a tokio_postgres::Client, Statement, Vec<ToSqlHelper>) -> F,
-    ) -> BoxFuture<'a, QueryResult<R>>
+    /// Everything that needs the type of the query
+    fn build_query<T>(&self, query: T) -> BuiltQuery
     where
         T: QueryFragment<diesel::pg::Pg> + QueryId,
-        F: Future<Output = QueryResult<R>> + Send + 'a,
-        R: Send,
     {
         self.record_instrumentation(InstrumentationEvent::start_query(&diesel::debug_query(
             &query,
@@ -570,30 +570,49 @@ impl AsyncPgConnection {
 
         let bind_data = construct_bind_data(&query);
 
-        // The code that doesn't need the `T` generic parameter is in a separate function to reduce LLVM IR lines
-        self.with_prepared_statement_after_sql_built(
-            callback,
-            query.is_safe_to_cache_prepared(&Pg),
-            T::query_id(),
-            query.to_sql(&mut query_builder, &Pg),
+        BuiltQuery {
+            is_safe_to_cache_prepared: query.is_safe_to_cache_prepared(&Pg),
+            query_id: T::query_id(),
+            to_sql_result: query.to_sql(&mut query_builder, &Pg),
             query_builder,
             bind_data,
-        )
+        }
+    }
+
+    // `load_built` and `execute_built` are not generic, so rustc compiles the futures behind them
+    // once, as part of diesel-async. A generic function is compiled again in each crate that
+    // executes a query, and these futures contain most of tokio-postgres' query code.
+    #[inline(never)]
+    fn load_built<'a>(
+        &'a self,
+        query: BuiltQuery,
+    ) -> BoxFuture<'a, QueryResult<BoxStream<'static, QueryResult<PgRow>>>> {
+        let load = self.with_prepared_statement_after_sql_built(load_prepared, query);
+        self.run_with_connection_future(load)
+    }
+
+    #[inline(never)]
+    fn execute_built<'a>(&'a self, query: BuiltQuery) -> BoxFuture<'a, QueryResult<usize>> {
+        let execute = self.with_prepared_statement_after_sql_built(execute_prepared, query);
+        self.run_with_connection_future(execute)
     }
 
     fn with_prepared_statement_after_sql_built<'a, F, R>(
         &'a self,
         callback: fn(&'a tokio_postgres::Client, Statement, Vec<ToSqlHelper>) -> F,
-        is_safe_to_cache_prepared: QueryResult<bool>,
-        query_id: Option<std::any::TypeId>,
-        to_sql_result: QueryResult<()>,
-        query_builder: PgQueryBuilder,
-        bind_data: BindData,
+        query: BuiltQuery,
     ) -> BoxFuture<'a, QueryResult<R>>
     where
         F: Future<Output = QueryResult<R>> + Send + 'a,
         R: Send,
     {
+        let BuiltQuery {
+            is_safe_to_cache_prepared,
+            query_id,
+            to_sql_result,
+            query_builder,
+            bind_data,
+        } = query;
         let raw_connection = &self.conn;
         let stmt_cache = &self.stmt_cache;
         let metadata_cache = &self.metadata_cache;
