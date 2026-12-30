@@ -49,14 +49,14 @@ pub struct AsyncMysqlLikeConnection<DB: MysqlLikeBackend> {
 pub trait MysqlLikeAsyncBackend: MysqlLikeBackend
 where
     Self: Send + Sync + Unpin,
-    Self: UrlHelper,
+    Self: UrlHelper + RunBuiltQuery,
 {
 }
 
 impl<DB: MysqlLikeBackend> MysqlLikeAsyncBackend for DB
 where
     DB: Send + Sync + Unpin,
-    DB: UrlHelper,
+    DB: UrlHelper + RunBuiltQuery,
 {
 }
 
@@ -108,10 +108,8 @@ where
             + diesel::query_builder::QueryId
             + 'query,
     {
-        self.with_prepared_statement(source.as_query(), |conn, stmt, binds| async move {
-            Ok(Self::poll_result_stream(conn, stmt, binds).await?.boxed())
-        })
-        .boxed()
+        let query = self.build_query(source.as_query());
+        DB::load_built(self, query)
     }
 
     fn execute_returning_count<'conn, 'query, T>(
@@ -123,15 +121,8 @@ where
             + diesel::query_builder::QueryId
             + 'query,
     {
-        self.with_prepared_statement(source, |conn, stmt, binds| async move {
-            let params = mysql_async::Params::try_from(binds)?;
-            conn.exec_drop(&stmt.0, params)
-                .await
-                .map_err(ErrorHelper::<DB>::new)?;
-            conn.affected_rows()
-                .try_into()
-                .map_err(|e| diesel::result::Error::DeserializationError(Box::new(e)))
-        })
+        let query = self.build_query(source);
+        DB::execute_built(self, query)
     }
 }
 
@@ -260,21 +251,10 @@ where
         }
     }
 
-    fn with_prepared_statement<'conn, T, F, R>(
-        &'conn mut self,
-        query: T,
-        callback: impl (FnOnce(
-            &'conn mut mysql_async::Conn,
-            MaybeCached<'conn, StatementHelper<Statement>>,
-            ToSqlHelper<DB>,
-        ) -> F)
-        + Send
-        + 'conn,
-    ) -> BoxFuture<'conn, QueryResult<R>>
+    /// Everything that needs the type of the query
+    fn build_query<T>(&mut self, query: T) -> BuiltQuery<DB>
     where
-        R: Send + 'conn,
         T: QueryFragment<DB> + QueryId,
-        F: Future<Output = QueryResult<R>> + Send,
     {
         let backend = &DB::default();
         self.instrumentation()
@@ -286,6 +266,63 @@ where
             .collect_binds(&mut bind_collector, &mut (), backend)
             .map(|()| bind_collector);
 
+        let is_safe_to_cache_prepared = query.is_safe_to_cache_prepared(backend);
+        let mut qb = DB::QueryBuilder::new();
+        let sql = query.to_sql(&mut qb, backend).map(|()| qb.finish());
+
+        BuiltQuery {
+            is_safe_to_cache_prepared,
+            query_id: T::query_id(),
+            sql,
+            bind_collector,
+        }
+    }
+
+    pub(crate) fn load_prepared<'conn>(
+        &'conn mut self,
+        query: BuiltQuery<DB>,
+    ) -> LoadFuture<'conn, DB> {
+        self.with_prepared_statement(query, |conn, stmt, binds| async move {
+            Ok(Self::poll_result_stream(conn, stmt, binds).await?.boxed())
+        })
+    }
+
+    pub(crate) fn execute_prepared<'conn>(
+        &'conn mut self,
+        query: BuiltQuery<DB>,
+    ) -> BoxFuture<'conn, QueryResult<usize>> {
+        self.with_prepared_statement(query, |conn, stmt, binds| async move {
+            let params = mysql_async::Params::try_from(binds)?;
+            conn.exec_drop(&stmt.0, params)
+                .await
+                .map_err(ErrorHelper::<DB>::new)?;
+            conn.affected_rows()
+                .try_into()
+                .map_err(|e| diesel::result::Error::DeserializationError(Box::new(e)))
+        })
+    }
+
+    fn with_prepared_statement<'conn, F, R>(
+        &'conn mut self,
+        query: BuiltQuery<DB>,
+        callback: impl (FnOnce(
+            &'conn mut mysql_async::Conn,
+            MaybeCached<'conn, StatementHelper<Statement>>,
+            ToSqlHelper<DB>,
+        ) -> F)
+        + Send
+        + 'conn,
+    ) -> BoxFuture<'conn, QueryResult<R>>
+    where
+        R: Send + 'conn,
+        F: Future<Output = QueryResult<R>> + Send,
+    {
+        let BuiltQuery {
+            is_safe_to_cache_prepared,
+            query_id,
+            sql,
+            bind_collector,
+        } = query;
         let AsyncMysqlLikeConnection {
             conn,
             stmt_cache,
@@ -294,11 +331,6 @@ where
             stmt_to_free,
             ..
         } = self;
-
-        let is_safe_to_cache_prepared = query.is_safe_to_cache_prepared(backend);
-        let mut qb = DB::QueryBuilder::new();
-        let sql = query.to_sql(&mut qb, backend).map(|()| qb.finish());
-        let query_id = T::query_id();
 
         async move {
             // We need to close any non-cached statement explicitly here as otherwise
@@ -424,6 +456,47 @@ where
 
 pub(crate) trait UrlHelper: MysqlLikeBackend {
     fn check_and_replace_schema<'a>(url: &'a str) -> Result<Cow<'a, str>, UrlError>;
+}
+
+/// The SQL and the binds of a query, without the type of the query
+pub(crate) struct BuiltQuery<DB: MysqlLikeBackend> {
+    is_safe_to_cache_prepared: QueryResult<bool>,
+    query_id: Option<std::any::TypeId>,
+    sql: QueryResult<String>,
+    bind_collector: QueryResult<RawBytesBindCollector<DB>>,
+}
+
+pub(crate) type LoadFuture<'conn, DB> =
+    BoxFuture<'conn, QueryResult<BoxStream<'conn, QueryResult<MysqlLikeRow<DB>>>>>;
+
+/// Runs a query on a connection of this backend
+///
+/// rustc compiles a generic function again in each crate that uses it. The functions of
+/// [`AsyncMysqlLikeConnection`] are generic over the backend, so each backend overrides these
+/// functions. An override isn't generic, so rustc compiles it and the futures behind it once,
+/// as part of diesel-async.
+pub(crate) trait RunBuiltQuery: MysqlLikeBackend {
+    fn load_built<'conn>(
+        conn: &'conn mut AsyncMysqlLikeConnection<Self>,
+        query: BuiltQuery<Self>,
+    ) -> LoadFuture<'conn, Self>
+    where
+        Self: MysqlLikeAsyncBackend,
+        QueryFragmentHelper: QueryFragmentForCachedStatement<Self>,
+    {
+        conn.load_prepared(query)
+    }
+
+    fn execute_built<'conn>(
+        conn: &'conn mut AsyncMysqlLikeConnection<Self>,
+        query: BuiltQuery<Self>,
+    ) -> BoxFuture<'conn, QueryResult<usize>>
+    where
+        Self: MysqlLikeAsyncBackend,
+        QueryFragmentHelper: QueryFragmentForCachedStatement<Self>,
+    {
+        conn.execute_prepared(query)
+    }
 }
 
 impl<DB: MysqlLikeAsyncBackend> AsyncMultiConnectionHelper for AsyncMysqlLikeConnection<DB>

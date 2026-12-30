@@ -3,8 +3,9 @@ use std::borrow::Cow;
 use diesel::connection::statement_cache::QueryFragmentForCachedStatement;
 use diesel::mysql::Mysql;
 use diesel::prelude::QueryResult;
+use futures_core::future::BoxFuture;
 
-use crate::mysql_like::UrlHelper;
+use crate::mysql_like::{BuiltQuery, LoadFuture, RunBuiltQuery, UrlHelper};
 use crate::stmt_cache::QueryFragmentHelper;
 
 use super::mysql_like::AsyncMysqlLikeConnection;
@@ -49,5 +50,23 @@ impl UrlHelper for Mysql {
     //`mysql_async` checks this for us
     fn check_and_replace_schema<'a>(url: &'a str) -> Result<Cow<'a, str>, mysql_async::UrlError> {
         Ok(url.into())
+    }
+}
+
+impl RunBuiltQuery for Mysql {
+    #[inline(never)]
+    fn load_built<'conn>(
+        conn: &'conn mut AsyncMysqlConnection,
+        query: BuiltQuery<Self>,
+    ) -> LoadFuture<'conn, Self> {
+        conn.load_prepared(query)
+    }
+
+    #[inline(never)]
+    fn execute_built<'conn>(
+        conn: &'conn mut AsyncMysqlConnection,
+        query: BuiltQuery<Self>,
+    ) -> BoxFuture<'conn, QueryResult<usize>> {
+        conn.execute_prepared(query)
     }
 }
