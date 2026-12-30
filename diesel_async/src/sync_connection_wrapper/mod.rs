@@ -166,25 +166,8 @@ mod implementation {
             T: AsQuery + 'query,
             T::Query: QueryFragment<Self::Backend> + QueryId + 'query,
         {
-            self.execute_with_prepared_query(source.as_query(), |conn, query| {
-                use diesel::row::IntoOwnedRow;
-                let mut cache = <<<C as LoadConnection>::Row<'_, '_> as IntoOwnedRow<
-                    <C as Connection>::Backend,
-                >>::Cache as Default>::default();
-                let cursor = conn.load(&query)?;
-
-                let size_hint = cursor.size_hint();
-                let mut out = Vec::with_capacity(size_hint.1.unwrap_or(size_hint.0));
-                // we use an explicit loop here to easily propagate possible errors
-                // as early as possible
-                for row in cursor {
-                    out.push(Ok(IntoOwnedRow::into_owned(row?, &mut cache)));
-                }
-
-                Ok(out)
-            })
-            .map_ok(|rows| futures_util::stream::iter(rows).boxed())
-            .boxed()
+            let query = self.collect_query(source.as_query());
+            self.run_collected_query(query, load_rows)
         }
 
         fn execute_returning_count<'query, T>(
@@ -194,10 +177,39 @@ mod implementation {
         where
             T: QueryFragment<Self::Backend> + QueryId,
         {
-            self.execute_with_prepared_query(source, |conn, query| {
-                conn.execute_returning_count(&query)
-            })
+            let query = self.collect_query(source);
+            self.run_collected_query(query, C::execute_returning_count)
         }
+    }
+
+    fn load_rows<C, MD, O>(
+        conn: &mut C,
+        query: &CollectedQuery<MD>,
+    ) -> QueryResult<BoxStream<'static, QueryResult<O>>>
+    where
+        C: LoadConnection,
+        <C as Connection>::Backend: DieselReserveSpecialization,
+        MD: BindData,
+        for<'a> <C::Backend as Backend>::BindCollector<'a>:
+            MoveableBindCollector<C::Backend, BindData = MD>,
+        O: 'static + Send,
+        for<'conn, 'query> <C as LoadConnection>::Row<'conn, 'query>:
+            IntoOwnedRow<'conn, <C as Connection>::Backend, OwnedRow = O>,
+    {
+        let mut cache = <<<C as LoadConnection>::Row<'_, '_> as IntoOwnedRow<
+            <C as Connection>::Backend,
+        >>::Cache as Default>::default();
+        let cursor = conn.load(query)?;
+
+        let size_hint = cursor.size_hint();
+        let mut out = Vec::with_capacity(size_hint.1.unwrap_or(size_hint.0));
+        // we use an explicit loop here to easily propagate possible errors
+        // as early as possible
+        for row in cursor {
+            out.push(Ok(IntoOwnedRow::into_owned(row?, &mut cache)));
+        }
+
+        Ok(futures_util::stream::iter(out).boxed())
     }
 
     impl<C, S, MD, O> AsyncConnection for SyncConnectionWrapper<C, S>
@@ -430,27 +442,20 @@ mod implementation {
                 .boxed()
         }
 
-        fn execute_with_prepared_query<'a, MD, Q, R>(
-            &mut self,
-            query: Q,
-            callback: impl FnOnce(&mut C, &CollectedQuery<MD>) -> QueryResult<R> + Send + 'static,
-        ) -> BoxFuture<'a, QueryResult<R>>
+        /// Everything that needs the type of the query
+        fn collect_query<MD, Q>(&mut self, query: Q) -> QueryResult<CollectedQuery<MD>>
         where
             // Backend bounds
             <C as Connection>::Backend: std::default::Default + DieselReserveSpecialization,
             <C::Backend as Backend>::QueryBuilder: std::default::Default,
             // Connection bounds
-            C: Connection + LoadConnection + WithMetadataLookup + 'static,
-            <C as Connection>::TransactionManager: Send,
+            C: Connection + WithMetadataLookup,
             // BindCollector bounds
             MD: BindData,
             for<'b> <C::Backend as Backend>::BindCollector<'b>:
                 MoveableBindCollector<C::Backend, BindData = MD> + std::default::Default,
             // Arguments/Return bounds
             Q: QueryFragment<C::Backend> + QueryId,
-            R: Send + 'static,
-            // SpawnBlocking bounds
-            S: SpawnBlocking,
         {
             let backend = C::Backend::default();
 
@@ -476,11 +481,30 @@ mod implementation {
                 .map(|_| query_builder.finish());
             let is_safe_to_cache_prepared = query.is_safe_to_cache_prepared(&backend);
 
-            self.spawn_blocking(|inner| {
-                collect_bind_result?;
-                let query = CollectedQuery::new(sql?, is_safe_to_cache_prepared?, collector_data);
-                callback(inner, &query)
-            })
+            collect_bind_result?;
+            Ok(CollectedQuery::new(
+                sql?,
+                is_safe_to_cache_prepared?,
+                collector_data,
+            ))
+        }
+
+        // The type of the query must not be part of the task. Otherwise rustc compiles the task,
+        // and all of the runtime's code that spawns and awaits it, again for each query. That's
+        // also why `callback` is a function pointer: a closure has the generic parameters of the
+        // function that contains it.
+        fn run_collected_query<'a, MD, R>(
+            &mut self,
+            query: QueryResult<CollectedQuery<MD>>,
+            callback: fn(&mut C, &CollectedQuery<MD>) -> QueryResult<R>,
+        ) -> BoxFuture<'a, QueryResult<R>>
+        where
+            C: Connection + 'static,
+            MD: BindData,
+            R: Send + 'static,
+            S: SpawnBlocking,
+        {
+            self.spawn_blocking(move |inner| callback(inner, &query?))
         }
 
         /// Gets an exclusive access to the underlying diesel Connection
